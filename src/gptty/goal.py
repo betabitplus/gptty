@@ -43,9 +43,20 @@ class ParsedGoalResponse:
 
 
 _GOAL_LINE_RE = re.compile(
-    r"^GPTTY_GOAL:\s*(CONTINUE|COMPLETE|BLOCKED)\s*$",
+    r"^GPTTY\\?_GOAL:\s*(CONTINUE|COMPLETE|BLOCKED)\s*$",
     re.IGNORECASE,
 )
+_CHECKPOINT_LINE_RE = re.compile(
+    r"^GPTTY\\?_CHECKPOINT:\s*(.*)$", re.IGNORECASE,
+)
+
+
+def _unwrap_protocol_escape(value: str) -> str:
+    """Accept presentation escaping only on the two protocol header lines."""
+    value = value.strip()
+    if value.startswith("<escape>") and value.endswith("</escape>"):
+        return value[len("<escape>") : -len("</escape>")].strip()
+    return value
 
 
 def parse_goal_response(text: str | None) -> ParsedGoalResponse:
@@ -57,7 +68,9 @@ def parse_goal_response(text: str | None) -> ParsedGoalResponse:
     if first_content_index is None:
         return ParsedGoalResponse(signal=None, body="")
 
-    match = _GOAL_LINE_RE.fullmatch(lines[first_content_index].strip())
+    match = _GOAL_LINE_RE.fullmatch(
+        _unwrap_protocol_escape(lines[first_content_index])
+    )
     if match is None:
         return ParsedGoalResponse(signal=None, body=raw.strip())
 
@@ -68,10 +81,13 @@ def parse_goal_response(text: str | None) -> ParsedGoalResponse:
         stripped = lines[index].strip()
         if not stripped:
             continue
-        if stripped.upper().startswith(GOAL_CHECKPOINT_PREFIX):
+        checkpoint_match = _CHECKPOINT_LINE_RE.fullmatch(
+            _unwrap_protocol_escape(stripped)
+        )
+        if checkpoint_match is not None:
             checkpoint_index = index
             checkpoint = _parse_checkpoint(
-                stripped[len(GOAL_CHECKPOINT_PREFIX) :].strip()
+                _unwrap_protocol_escape(checkpoint_match.group(1))
             )
         break
 

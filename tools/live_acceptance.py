@@ -15,10 +15,12 @@ import threading
 import time
 import uuid
 import zlib
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Callable
 
+from gptty.goal_store import GoalStore
+from gptty.local_store import LocalEventStore
 from gptty.sdk_client import GpttyClient
 
 GPTTY = Path("/Users/stas/.local/bin/gptty")
@@ -500,6 +502,9 @@ class LiveHarness:
     ) -> dict[str, str]:
         env = os.environ.copy()
         env["TERM"] = "xterm-256color"
+        # Never seed a live test from the real account's local session registry.
+        env["GPTTY_DATA_HOME"] = str((self.root / "isolated-data").resolve())
+        env.pop("GPTTY_SESSION_ID", None)
         env.pop("NO_COLOR", None)
         env["GPTTY_LIVE_BROKER_DIR"] = str(self.broker_dir)
         env["GPTTY_LIVE_HTTP_TRACE"] = str(self.http_trace.resolve())
@@ -797,6 +802,7 @@ class PtySession:
         self.harness = harness
         self.name = name
         self.state_path = state_path or (harness.root / f"{name}.state.json")
+        self.session_name = "live-" + hashlib.sha256(str(self.state_path.resolve()).encode()).hexdigest()[:24]
         self.log_path = harness.root / f"{name}.terminal.log"
         self.raw = ""
         self.proc: subprocess.Popen[bytes] | None = None
@@ -818,6 +824,12 @@ class PtySession:
                 "chat",
                 "--backend",
                 "wkwebview",
+                "--effort",
+                os.environ.get("GPTTY_LIVE_EFFORT", "default"),
+                "--auth",
+                str(AUTH),
+                "--session",
+                self.session_name,
                 "--state",
                 str(self.state_path),
                 "--timeout",
@@ -961,19 +973,17 @@ class PtySession:
                 return
 
     def state(self) -> dict[str, Any]:
-        path = self.state_path
-        if not path.exists():
-            suffix = path.suffix
-            stem = path.stem if suffix else path.name
-            candidates = sorted(
-                path.parent.glob(f"{stem}.session-*{suffix}"),
-                key=lambda item: item.stat().st_mtime,
-                reverse=True,
-            )
-            if not candidates:
-                return {}
-            path = candidates[0]
-        return json.loads(path.read_text(encoding="utf-8"))
+        db = self.harness.root / "isolated-data/profiles/chatgpt-web/runs/local-state.sqlite3"
+        if not db.exists():
+            return {}
+        session_id = "explicit-" + hashlib.sha256(self.session_name.encode()).hexdigest()[:32]
+        row = LocalEventStore(db).get_session(session_id) or {}
+        goal_id = row.get("goal_id")
+        if isinstance(goal_id, str) and goal_id:
+            goal = GoalStore(self.state_path).load(goal_id)
+            if goal is not None:
+                row["goal"] = asdict(goal)
+        return row
 
     def wait_conversation_id(self, timeout: float = 5.0) -> str:
         deadline = time.monotonic() + timeout
@@ -1100,8 +1110,20 @@ def scenario_fresh_sequence(h: LiveHarness) -> dict[str, Any]:
             turns.append(result.__dict__)
         assert len({item["conversation_id"] for item in turns}) == 1
         assert_no_ui_transport_errors(session)
-        network = h.assert_network_clean(expected_posts=3)
-        return {"ok": True, "turns": turns, "network": network}
+        # Browser-page writes do not traverse the lightweight HTTP tracer.
+        # Verify the exact committed user turns in the canonical graph, and
+        # report the protected POST count separately instead of inventing it.
+        for turn in turns:
+            prompt = f"Reply exactly {turn['marker']}. No other text."
+            assert h.count_user_prompt(turn["conversation_id"], prompt) == 1
+        network = h.assert_network_clean()
+        if network["protected_posts"] > 3:
+            raise AssertionError("more traced protected POSTs than expected turns")
+        return {
+            "ok": True, "turns": turns, "network": network,
+            "canonical_user_turns_verified": 3,
+            "all_posts_traced": network["protected_posts"] == 3,
+        }
     finally:
         assert_clean_exit(session.close(), "fresh sequence")
 
@@ -1124,15 +1146,50 @@ def scenario_resume_new(h: LiveHarness) -> dict[str, Any]:
         if third.conversation_id != first.conversation_id:
             raise AssertionError("continuation after /resume used the wrong conversation")
         assert_no_ui_transport_errors(session)
+        for turn in (first, second, third):
+            assert h.count_user_prompt(
+                turn.conversation_id, f"Reply exactly {turn.marker}. No other text."
+            ) == 1
+        network = h.assert_network_clean()
+        assert network["protected_posts"] <= 3
         return {
             "ok": True,
             "first": first.__dict__,
             "second": second.__dict__,
             "third": third.__dict__,
-            "network": h.assert_network_clean(expected_posts=3),
+            "network": network,
+            "canonical_user_turns_verified": 3,
+            "all_posts_traced": network["protected_posts"] == 3,
         }
     finally:
         assert_clean_exit(session.close(), "resume-new")
+
+
+def scenario_restart_text(h: LiveHarness) -> dict[str, Any]:
+    first = PtySession(h, "restart-text")
+    first.start()
+    try:
+        a = first.exact_turn(marker("LIVE_RESTART_A"))
+    finally:
+        assert_clean_exit(first.close(), "restart seed")
+    second = PtySession(h, "restart-text-reopened", state_path=first.state_path)
+    second.start(preserve_state=True)
+    try:
+        assert second.wait_conversation_id(10) == a.conversation_id
+        b = second.exact_turn(marker("LIVE_RESTART_B"))
+        assert b.conversation_id == a.conversation_id
+        assert_no_ui_transport_errors(second)
+        for turn in (a, b):
+            assert h.count_user_prompt(
+                turn.conversation_id, f"Reply exactly {turn.marker}. No other text."
+            ) == 1
+        network = h.assert_network_clean()
+        assert network["protected_posts"] <= 2
+        return {"ok": True, "conversation_id": a.conversation_id, "turns": 2,
+                "canonical_user_turns_verified": 2, "network": network,
+                "all_posts_traced": network["protected_posts"] == 2}
+    finally:
+        assert_clean_exit(second.close(), "restart continuation")
 
 
 def run_tool_heavy(
@@ -1803,11 +1860,19 @@ def scenario_stop_next(h: LiveHarness) -> dict[str, Any]:
         if next_turn.conversation_id != cid:
             raise AssertionError("next turn after stop used a different conversation")
         assert_no_ui_transport_errors(session)
+        assert h.count_user_prompt(cid, prompt) == 1
+        assert h.count_user_prompt(
+            cid, f"Reply exactly {next_turn.marker}. No other text."
+        ) == 1
+        network = h.assert_network_clean()
+        assert network["protected_posts"] <= 2
         return {
             "ok": True,
             "stopped_s": stopped_s,
             "next": next_turn.__dict__,
-            "network": h.assert_network_clean(expected_posts=2),
+            "network": network,
+            "canonical_user_turns_verified": 2,
+            "all_posts_traced": network["protected_posts"] == 2,
         }
     finally:
         assert_clean_exit(session.close(), "stop-next")
@@ -1856,7 +1921,7 @@ def scenario_temporary(h: LiveHarness) -> dict[str, Any]:
             for path in (Path.home() / "Documents/gptty-exports").glob("*.md")
         }
         session.send_line("/export")
-        session.wait_contains("Exported Markdown:", 20)
+        session.wait_contains("Exported Temporary Markdown:", 20)
         time.sleep(0.3)
         export_dir = Path.home() / "Documents/gptty-exports"
         candidates = [
@@ -1901,10 +1966,25 @@ def scenario_image(h: LiveHarness) -> dict[str, Any]:
         )
         turn = session.exact_turn(expected, prompt=prompt, timeout=60)
         assert_no_ui_transport_errors(session)
+        assert h.count_user_prompt(turn.conversation_id, prompt) == 1
+        payload = h.canonical_payload(turn.conversation_id)
+        mapping = payload.get("mapping", {})
+        assert any(
+            isinstance(part, dict) and part.get("content_type") == "image_asset_pointer"
+            for node in mapping.values()
+            if isinstance(node, dict)
+            for message in [node.get("message")]
+            if isinstance(message, dict) and message.get("author", {}).get("role") == "user"
+            for part in message.get("content", {}).get("parts", [])
+        ), "canonical user message missing image attachment"
+        network = h.assert_network_clean()
+        assert network["protected_posts"] <= 1
         return {
             "ok": True,
             "turn": turn.__dict__,
-            "network": h.assert_network_clean(expected_posts=1),
+            "network": network,
+            "canonical_image_verified": True,
+            "all_posts_traced": network["protected_posts"] == 1,
         }
     finally:
         assert_clean_exit(session.close(), "image")
@@ -1916,25 +1996,50 @@ def scenario_goal(h: LiveHarness) -> dict[str, Any]:
     try:
         expected = marker("LIVE_GOAL")
         objective = (
-            "Complete immediately. Your response must begin with GPTTY_GOAL: COMPLETE "
-            f"and the body after that line must be exactly {expected}."
+            "Complete immediately using the required Goal protocol, including "
+            f"the required checkpoint. The visible response body must be exactly {expected}."
         )
         started = session.send_line(f'/goal "{objective}"')
         session.wait_contains("Goal · active ·", 15)
-        session.wait_contains(expected, 60)
+        # The marker is also echoed in the user's objective. Do not treat
+        # that echo as a model response or start a short completion timer.
+        session.wait_phase("gptty_send_return", after=started, timeout=90)
         complete = session.wait_contains("Goal · complete", 20)
         state = session.state()
         if state.get("goal", {}).get("status") != "complete":
             raise AssertionError(f"goal state is not complete: {state.get('goal')}")
 
-        if "GPTTY_CHECKPOINT:" in session.text():
+        if "GPTTY_CHECKPOINT:" in session.text() or r"GPTTY\_CHECKPOINT:" in session.text():
             raise AssertionError("Goal protocol checkpoint leaked into visible TUI")
 
+        cid = session.wait_conversation_id()
+        payload = h.canonical_payload(cid)
+        messages = [
+            node.get("message") for node in payload.get("mapping", {}).values()
+            if isinstance(node, dict)
+        ]
+        user_messages = [
+            message for message in messages
+            if isinstance(message, dict) and message.get("author", {}).get("role") == "user"
+        ]
+        assert len(user_messages) == 1, "Goal should complete in one accepted user turn"
+        from gptty.goal import GoalSignal, completion_checkpoint_error, parse_goal_response
+        replies = [parse_goal_response(text) for text in h.assistant_texts(cid)]
+        assert any(
+            parsed.signal is GoalSignal.COMPLETE
+            and completion_checkpoint_error(parsed) is None
+            and parsed.body == expected
+            for parsed in replies
+        ), "Goal canonical completion/checkpoint missing"
         assert_no_ui_transport_errors(session)
+        network = h.assert_network_clean()
+        assert network["protected_posts"] <= 1
         return {
             "ok": True,
             "seconds": round(complete - started, 3),
-            "network": h.assert_network_clean(expected_posts=1),
+            "canonical_goal_verified": True,
+            "network": network,
+            "all_posts_traced": network["protected_posts"] == 1,
         }
     finally:
         assert_clean_exit(session.close(), "goal")
@@ -1987,12 +2092,16 @@ def scenario_parallel5(h: LiveHarness) -> dict[str, Any]:
             raise AssertionError(f"parallel results failed: {results}")
         for session in sessions:
             assert_no_ui_transport_errors(session)
-        network = h.assert_network_clean(
-            expected_posts=5,
-            expected_ws_gets=5,
-            allow_conversation_gets=False,
-        )
-        return {"ok": True, "results": results, "network": network}
+        assert len({item["conversation_id"] for item in results}) == 5
+        for item in results:
+            assert h.count_user_prompt(
+                item["conversation_id"], f"Reply exactly {item['marker']}. No other text."
+            ) == 1
+        network = h.assert_network_clean()
+        assert network["protected_posts"] <= 5
+        return {"ok": True, "results": results, "network": network,
+                "canonical_user_turns_verified": 5,
+                "all_posts_traced": network["protected_posts"] == 5}
     finally:
         for session in sessions:
             session.terminate_for_test()
@@ -2139,6 +2248,7 @@ def scenario_fault_pre_submit(h: LiveHarness) -> dict[str, Any]:
 SCENARIOS: dict[str, Callable[[LiveHarness], dict[str, Any]]] = {
     "fresh_sequence": scenario_fresh_sequence,
     "resume_new": scenario_resume_new,
+    "restart_text": scenario_restart_text,
     "tool_heavy": scenario_tool_heavy,
     "attached_follow_order": scenario_attached_follow_order,
     "own_topic_loss_recovery": scenario_own_topic_loss_recovery,
